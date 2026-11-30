@@ -199,8 +199,11 @@ void nfc_tag_14a_4_base_respond(nfc_tag_14a_4_tcl_state_t *m_tcl_session_state) 
     }
 }
 
-bool nfc_tag_14a_4_base_handler(nfc_tag_14a_4_tcl_state_t *m_tcl_session_state, uint8_t *data, uint16_t szBytes) {
-    if (szBytes == 0) return false;
+bool nfc_tag_14a_4_base_handler(nfc_tag_14a_4_tcl_state_t *m_tcl_session_state, uint8_t *data, uint16_t szDataBits) {
+    if (szDataBits < 24 || szDataBits > MAX_NFC_RX_BUFFER_SIZE * 8 || (szDataBits % 8) != 0) return false;
+    uint16_t szBytes = szDataBits / 8;
+    if (!nfc_tag_14a_checks_crc(data, szBytes)) return false;
+    szBytes -= NFC_TAG_14A_CRC_LENGTH;
     uint8_t pcb = data[0];
 
     /* ---- S-block ---- */
@@ -306,8 +309,8 @@ bool nfc_tag_14a_4_base_handler(nfc_tag_14a_4_tcl_state_t *m_tcl_session_state, 
 /*  State handler (called from NFCT ISR on each received frame)        */
 /* ------------------------------------------------------------------ */
 
-static void nfc_tag_14a_4_state_handler(uint8_t *data, uint16_t szBytes) {
-    if (!nfc_tag_14a_4_base_handler(&m_tcl_session_state, data, szBytes)) return;
+static void nfc_tag_14a_4_state_handler(uint8_t *data, uint16_t szDataBits) {
+    if (!nfc_tag_14a_4_base_handler(&m_tcl_session_state, data, szDataBits)) return;
     
     /* APDU complete — check static table first, then WTX */
     uint8_t  *static_resp = NULL;
