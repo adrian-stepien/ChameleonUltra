@@ -56,6 +56,9 @@ typedef struct __attribute__((packed)) {
     uint8_t  m_apdu_buf[NFC_14A_4_MAX_APDU];
     uint16_t m_apdu_len;
     bool     m_apdu_pending;
+    bool     m_command_chaining;
+    bool     m_apdu_overflow;
+    bool     m_response_pending;
     uint8_t  m_resp_buf[NFC_14A_4_MAX_APDU];
     uint16_t m_resp_len;
     bool     m_response_ready;

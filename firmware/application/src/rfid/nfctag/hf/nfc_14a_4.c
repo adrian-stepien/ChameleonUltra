@@ -25,6 +25,7 @@
 #define PCB_IBLOCK_VAL      0x00
 #define PCB_RBLOCK_MASK     0xE6  /* R-block: bit8=1, bit7=0, bit6=1, bit3=0, bit2=1 */
 #define PCB_RBLOCK_VAL      0xA2  /* R(ACK) = 0xA2/0xA3, R(NAK) = 0xB2/0xB3 */
+#define PCB_RBLOCK_NAK_FLAG 0x10
 #define PCB_SBLOCK_MASK     0xC0
 #define PCB_SBLOCK_VAL      0xC0
 #define PCB_BLOCK_NUM       0x01
@@ -162,11 +163,12 @@ static void send_iblock(nfc_tag_14a_4_tcl_state_t *m_tcl_session_state) {
     if (len > NFC_14A_4_MAX_APDU) len = NFC_14A_4_MAX_APDU;
     memcpy(&m_tx_buf[off], m_tcl_session_state->m_resp_buf, len);
     nfc_tag_14a_tx_bytes(m_tx_buf, off + len, true);
+    m_tcl_session_state->m_response_pending = false;
     m_tcl_session_state->m_block_num ^= 1;
 }
 
-static void send_rack(nfc_tag_14a_4_tcl_state_t *m_tcl_session_state) {
-    uint8_t pcb = PCB_RBLOCK_VAL | (m_tcl_session_state->m_block_num & 0x01);
+static void send_rack(nfc_tag_14a_4_tcl_state_t *m_tcl_session_state, uint8_t block_num) {
+    uint8_t pcb = PCB_RBLOCK_VAL | (block_num & 0x01);
     if (m_tcl_session_state->m_cid_supported) {
         pcb |= PCB_CID_FOLLOWING;
         uint8_t buf[2] = { pcb, m_tcl_session_state->m_cid & 0x0F };
@@ -211,7 +213,7 @@ bool nfc_tag_14a_4_base_handler(nfc_tag_14a_4_tcl_state_t *m_tcl_session_state, 
         if ((pcb & 0xF7) == PCB_SBLOCK_DESELECT) {
             /* Echo DESELECT */
             nfc_tag_14a_tx_bytes(data, szBytes, true);
-            nfc_tag_14a_4_reset_handler();
+            nfc_tag_14a_4_reset_state(m_tcl_session_state);
             return false;
         }
         if ((pcb & 0x3F) == (PCB_SBLOCK_WTX & 0x3F)) {
@@ -241,12 +243,24 @@ bool nfc_tag_14a_4_base_handler(nfc_tag_14a_4_tcl_state_t *m_tcl_session_state, 
 
     /* ---- R-block ---- */
     if (is_rblock(pcb)) {
-        send_rack(m_tcl_session_state);
+        uint8_t block_num = m_tcl_session_state->m_block_num & 0x01;
+        bool matching_nak = (pcb & PCB_RBLOCK_NAK_FLAG) &&
+                            ((pcb & PCB_BLOCK_NUM) == (block_num ^ 1));
+        if (matching_nak && m_tcl_session_state->m_command_chaining) {
+            send_rack(m_tcl_session_state, block_num ^ 1);
+        } else if (matching_nak && m_tcl_session_state->m_resp_len > 0 &&
+                   !m_tcl_session_state->m_response_pending) {
+            m_tcl_session_state->m_block_num ^= 1;
+            send_iblock(m_tcl_session_state);
+        } else {
+            send_rack(m_tcl_session_state, block_num);
+        }
         return false;
     }
 
     /* ---- I-block ---- */
     if (is_iblock(pcb)) {
+        if (m_tcl_session_state->m_apdu_overflow) return false;
         uint8_t reader_blknum = pcb & PCB_BLOCK_NUM;
         bool    has_cid       = (pcb & PCB_CID_FOLLOWING) != 0;
         bool    has_nad       = (pcb & PCB_NAD_FOLLOWING) != 0;
@@ -254,18 +268,19 @@ bool nfc_tag_14a_4_base_handler(nfc_tag_14a_4_tcl_state_t *m_tcl_session_state, 
 
         uint8_t offset = 1;
         if (has_cid) {
-            m_tcl_session_state->m_cid_supported = true;
             offset++;  /* skip CID byte */
         }
         if (has_nad) offset++;
 
         if (offset >= szBytes) {
-            send_rack(m_tcl_session_state);
+            send_rack(m_tcl_session_state, m_tcl_session_state->m_block_num);
             return false;
         }
 
+        if (has_cid && m_tcl_session_state->m_cid_supported &&
+                (data[1] & 0x0F) != m_tcl_session_state->m_cid) return false;
+
         uint16_t apdu_len = szBytes - offset;
-        if (apdu_len > NFC_14A_4_MAX_APDU) apdu_len = NFC_14A_4_MAX_APDU;
 
         m_dbg_iblocks_rx++;
         m_dbg_last_rx_pcb = pcb;
@@ -278,26 +293,54 @@ bool nfc_tag_14a_4_base_handler(nfc_tag_14a_4_tcl_state_t *m_tcl_session_state, 
          * resend the last response without re-processing. */
         if (reader_blknum != (m_tcl_session_state->m_block_num & 0x01)) {
             /* Retransmit: resend last response */
-            if (m_tcl_session_state->m_resp_len > 0) {
+            if (m_tcl_session_state->m_command_chaining) {
+                send_rack(m_tcl_session_state, reader_blknum);
+            } else if (m_tcl_session_state->m_resp_len > 0) {
                 /* Restore block num to what we sent last time and resend */
                 m_tcl_session_state->m_block_num ^= 1;  /* undo the increment from last send */
                 send_iblock(m_tcl_session_state);
             } else {
-                send_rack(m_tcl_session_state);
+                send_rack(m_tcl_session_state, m_tcl_session_state->m_block_num);
             }
             return false;
         }
 
-        memcpy(m_tcl_session_state->m_apdu_buf, &data[offset], apdu_len);
-        m_tcl_session_state->m_apdu_len    = apdu_len;
-        m_tcl_session_state->m_apdu_pending = true;
+        if (m_tcl_session_state->m_response_pending) {
+            nfc_tag_14a_4_base_respond(m_tcl_session_state);
+            return false;
+        }
+
+        if (has_cid) {
+            m_tcl_session_state->m_cid_supported = true;
+            m_tcl_session_state->m_cid = data[1] & 0x0F;
+        }
+
+        if (!m_tcl_session_state->m_command_chaining) {
+            m_tcl_session_state->m_apdu_len = 0;
+            m_tcl_session_state->m_apdu_pending = false;
+            m_tcl_session_state->m_resp_len = 0;
+        }
+
+        if (apdu_len > NFC_14A_4_MAX_APDU - m_tcl_session_state->m_apdu_len) {
+            nfc_tag_14a_4_reset_state(m_tcl_session_state);
+            m_tcl_session_state->m_apdu_overflow = true;
+            return false;
+        }
+
+        memcpy(&m_tcl_session_state->m_apdu_buf[m_tcl_session_state->m_apdu_len], &data[offset], apdu_len);
+        m_tcl_session_state->m_apdu_len += apdu_len;
         m_tcl_session_state->m_response_ready = false;
 
         if (more_chain) {
-            send_rack(m_tcl_session_state);
+            m_tcl_session_state->m_command_chaining = true;
+            send_rack(m_tcl_session_state, reader_blknum);
+            m_tcl_session_state->m_block_num ^= 1;
             return false;
         }
-        
+
+        m_tcl_session_state->m_command_chaining = false;
+        m_tcl_session_state->m_apdu_pending = true;
+        m_tcl_session_state->m_response_pending = true;
         return true;
     }
 
@@ -358,6 +401,9 @@ void nfc_tag_14a_4_reset_state(nfc_tag_14a_4_tcl_state_t *m_tcl_session_state) {
     m_tcl_session_state->m_cid_supported  = false;
     m_tcl_session_state->m_cid            = 0;
     m_tcl_session_state->m_apdu_pending   = false;
+    m_tcl_session_state->m_command_chaining = false;
+    m_tcl_session_state->m_apdu_overflow  = false;
+    m_tcl_session_state->m_response_pending = false;
     m_tcl_session_state->m_response_ready = false;
     m_tcl_session_state->m_apdu_len       = 0;
     m_tcl_session_state->m_resp_len       = 0;

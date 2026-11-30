@@ -12,6 +12,7 @@ import tempfile
 
 TESTS = Path(__file__).resolve().parent / "nfc_14a_4"
 ROOT = TESTS.parents[3]
+GROUPS = ("frame", "chaining")
 
 
 def run(group, source_root, sanitize=False):
@@ -44,11 +45,16 @@ def test_frame():
     run("frame", ROOT)
 
 
+def test_chaining():
+    run("chaining", ROOT)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", type=Path, default=ROOT,
                         help="build the production sources from a different checkout")
-    parser.add_argument("--group", choices=("frame",), default="frame")
+    parser.add_argument("--group", choices=("all", *GROUPS), default="all")
     parser.add_argument("--sanitize", action="store_true", help="enable address and undefined-behavior sanitizers")
     args = parser.parse_args()
-    run(args.group, args.source_root.resolve(), args.sanitize)
+    for group in GROUPS if args.group == "all" else (args.group,):
+        run(group, args.source_root.resolve(), args.sanitize)
